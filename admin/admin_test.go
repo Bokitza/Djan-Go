@@ -575,3 +575,79 @@ func TestStaticAndRegistrationErrors(t *testing.T) {
 		Configure: func(_ *Ticket, config *admin.Config) { config.ListDisplay(admin.F(&stray)) },
 	})
 }
+
+func TestCalculatedColumns(t *testing.T) {
+	f := setup(t)
+	prefetches := 0
+	prefetchedRows := 0
+	site := admin.NewSite("Calculated")
+	admin.Register(site, admin.ModelAdmin[Ticket]{
+		Configure: func(ticket *Ticket, config *admin.Config) {
+			config.ListDisplay(
+				admin.Column("Summary", func(ticket *Ticket) any {
+					return ticket.Title + " (" + ticket.Status + ")"
+				}),
+				admin.Column("Owner name", func(ticket *Ticket) any {
+					owner := ticket.Owner.Cached()
+					if owner == nil {
+						return nil
+					}
+					return "by " + owner.Username
+				}, admin.F(&ticket.Owner)),
+				admin.PrefetchedColumn("Mark",
+					func(_ context.Context, tickets []*Ticket) (map[int64]string, error) {
+						prefetches++
+						prefetchedRows = len(tickets)
+						marks := make(map[int64]string, len(tickets))
+						for _, ticket := range tickets {
+							marks[ticket.ID] = "mark:" + ticket.Status
+						}
+						return marks, nil
+					},
+					func(ticket *Ticket, marks map[int64]string) any { return marks[ticket.ID] },
+				),
+			)
+		},
+	})
+	server := httptest.NewServer(withDatabase(f.database, site.Handler()))
+	t.Cleanup(server.Close)
+	jar, _ := cookiejar.New(nil)
+	bob := &client{t: t, base: server.URL, client: &http.Client{
+		Jar:           jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	if response, _ := bob.post("/admin/login/", url.Values{"username": {"bob"}, "password": {"password-bob"}, "next": {"/admin/"}}, nil); response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("login: %d", response.StatusCode)
+	}
+	response, body := bob.get("/admin/helpdesk/ticket/", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("list: %d", response.StatusCode)
+	}
+	if prefetches != 1 || prefetchedRows != len(f.tickets) {
+		t.Fatalf("prefetch calls=%d rows=%d, want 1 call for all %d rows", prefetches, prefetchedRows, len(f.tickets))
+	}
+	for _, text := range []string{"Summary", "bob open (open)", "by bob", "by alice", "mark:open", "mark:closed"} {
+		if !strings.Contains(body, text) {
+			t.Errorf("list missing %q", text)
+		}
+	}
+	if strings.Contains(body, "m7 15 5 5 5-5") {
+		t.Fatal("calculated columns must not be sortable")
+	}
+}
+
+func TestCalculatedColumnRejectsStrayPreload(t *testing.T) {
+	defer func() {
+		recovered := recover()
+		message, _ := recovered.(string)
+		if !strings.Contains(message, "admin_test.go:") || !strings.Contains(message, "not a declared field") {
+			t.Fatalf("expected a located configuration panic, got %v", recovered)
+		}
+	}()
+	var stray string
+	admin.Register(admin.NewSite("broken columns"), admin.ModelAdmin[Ticket]{
+		Configure: func(ticket *Ticket, config *admin.Config) {
+			config.ListDisplay(admin.Column("Nope", func(ticket *Ticket) any { return ticket.Title }, admin.F(&stray)))
+		},
+	})
+}

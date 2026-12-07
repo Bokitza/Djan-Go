@@ -3,6 +3,7 @@
 package admin
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -89,7 +90,7 @@ func (f Field) Labeled(label string) Field { f.label = label; return f }
 
 // Config collects list and form options. It is filled by ModelAdmin.Configure.
 type Config struct {
-	listDisplay         []Field
+	listDisplay         []ListColumn
 	searchFields        []Field
 	listFilter          []Field
 	autocompleteFilters []relatedRule
@@ -164,8 +165,13 @@ func ReadonlyWhen[T any](config *Config, condition func(r *Request, object *T) b
 	})
 }
 
+// ListColumn is one change-list column: a field, or a calculated column from Column or PrefetchedColumn.
+type ListColumn interface {
+	resolveListColumn(*models.ModelInfo) (column, error)
+}
+
 // ListDisplay sets the list columns. The first column links to the change page.
-func (c *Config) ListDisplay(fields ...Field) { c.listDisplay = fields }
+func (c *Config) ListDisplay(columns ...ListColumn) { c.listDisplay = columns }
 
 // SearchFields enables the search box over text fields.
 func (c *Config) SearchFields(fields ...*string) {
@@ -198,13 +204,14 @@ func (c *Config) Ordering(terms ...models.OrderTerm) { c.ordering = terms }
 
 // column is a resolved list column.
 type column struct {
-	label string
-	path  []*models.Field // foreign keys to follow
-	field *models.Field   // nil means the object label
+	label  string
+	path   []*models.Field // foreign keys to follow
+	field  *models.Field   // nil means the object label
+	render func(context.Context, *Site, *Request, []any) ([]cell, error)
 }
 
 func (c column) sortKey() string {
-	if len(c.path) > 0 || c.field == nil {
+	if c.render != nil || len(c.path) > 0 || c.field == nil {
 		return ""
 	}
 	return c.field.LookupName()
@@ -252,6 +259,21 @@ type resolvedConfig struct {
 	ordering     []string
 }
 
+func (f Field) resolveListColumn(info *models.ModelInfo) (column, error) {
+	path, final, err := resolveField(info, f)
+	if err != nil {
+		return column{}, err
+	}
+	label := f.label
+	if label == "" {
+		label = final.VerboseName
+		if len(path) > 0 {
+			label = path[len(path)-1].VerboseName + " " + lowerFirst(final.VerboseName)
+		}
+	}
+	return column{label: label, path: path, field: final}, nil
+}
+
 func resolveField(info *models.ModelInfo, field Field) ([]*models.Field, *models.Field, error) {
 	if len(field.label) > 0 && field.label[0] == '!' {
 		return nil, nil, fmt.Errorf("%s", field.label[1:])
@@ -291,20 +313,13 @@ func resolveConfig(info *models.ModelInfo, config *Config) (*resolvedConfig, []e
 		}
 		return final
 	}
-	for _, field := range config.listDisplay {
-		path, final, err := resolveField(info, field)
+	for _, item := range config.listDisplay {
+		resolvedColumn, err := item.resolveListColumn(info)
 		if err != nil {
 			problems = append(problems, fmt.Errorf("ListDisplay: %w", err))
 			continue
 		}
-		label := field.label
-		if label == "" {
-			label = final.VerboseName
-			if len(path) > 0 {
-				label = path[len(path)-1].VerboseName + " " + lowerFirst(final.VerboseName)
-			}
-		}
-		resolved.columns = append(resolved.columns, column{label: label, path: path, field: final})
+		resolved.columns = append(resolved.columns, resolvedColumn)
 	}
 	if len(resolved.columns) == 0 {
 		resolved.columns = defaultColumns(info)

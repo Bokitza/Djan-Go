@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -183,6 +184,9 @@ func followPath(ctx context.Context, objects []any, path []*models.Field) ([]any
 
 // columnCells renders one column for every object.
 func columnCells(ctx context.Context, site *Site, r *Request, info *models.ModelInfo, objects []any, column column) ([]cell, error) {
+	if column.render != nil {
+		return column.render(ctx, site, r, objects)
+	}
 	owners, err := followPath(ctx, objects, column.path)
 	if err != nil {
 		return nil, err
@@ -216,6 +220,60 @@ func columnCells(ctx context.Context, site *Site, r *Request, info *models.Model
 		cells[index] = displayValue(site, r, column.field, owner)
 	}
 	return cells, nil
+}
+
+// valueCell renders a calculated column value. nil is an em dash; other types reuse the list cell kinds.
+func valueCell(site *Site, value any) cell {
+	if value == nil {
+		return cell{Kind: "null"}
+	}
+	switch typed := value.(type) {
+	case template.HTML:
+		text := string(typed)
+		return cell{Kind: "html", HTML: typed, Text: truncate(text, 80), Full: text}
+	case decimal.Decimal:
+		return numberCell(typed)
+	case time.Time:
+		return cell{Kind: "datetime", Text: typed.Local().Format(site.dateTimeFormat()), Full: typed.Local().Format(time.RFC1123)}
+	case bool:
+		text := site.translate("No")
+		if typed {
+			text = site.translate("Yes")
+		}
+		return cell{Kind: "bool", Bool: typed, Text: text}
+	}
+	reflected := reflect.ValueOf(value)
+	switch reflected.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if reflected.IsNil() {
+			return cell{Kind: "null"}
+		}
+		return valueCell(site, reflected.Elem().Interface())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return numberCell(decimal.NewFromInt(reflected.Int()))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		parsed, err := decimal.NewFromString(strconv.FormatUint(reflected.Uint(), 10))
+		if err != nil {
+			break
+		}
+		return numberCell(parsed)
+	case reflect.Float32, reflect.Float64:
+		parsed, err := decimal.NewFromString(strconv.FormatFloat(reflected.Float(), 'f', -1, 64))
+		if err != nil {
+			break
+		}
+		return numberCell(parsed)
+	}
+	text := fmt.Sprint(value)
+	return cell{Kind: "text", Text: truncate(text, 80), Full: text}
+}
+
+func numberCell(value decimal.Decimal) cell {
+	places := int(-value.Exponent())
+	if places < 0 {
+		places = 0
+	}
+	return cell{Kind: "number", Text: formatNumber(value, places)}
 }
 
 // formatNumber rounds to places, drops trailing zeros and groups thousands: 12345.50 -> "12,345.5".
